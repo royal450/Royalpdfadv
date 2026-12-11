@@ -1,0 +1,104 @@
+# PDF Edit Master — Render-deployable (full server version)
+
+The **same** PDF Edit Master tool as the live Space, rebuilt as a standalone
+Python web service so it can be hosted on Render with a public link.
+**Not a static version** — the full server is here: real PyMuPDF
+extraction, pure-copy editing, cmap recovery, KHARAB LINE flow,
+Download / Share / Print — everything, with the Python backend.
+
+## What it does
+
+- **Upload a PDF** (up to 50 pages, 20 MB). Every extractable text becomes
+  a word-wise editable line in the TXT panel: body text, table text,
+  form fields (filled **and** empty, with labels) and notes/annotations.
+  A coverage pass guarantees no extractable character hides from the panel.
+- **Edit only through TXT** — never by clicking the PDF page. Words and
+  lines, never single characters, never glued words.
+- **Hindi / Devanagari exact** — words never break, no extra space, no
+  extra character. PyMuPDF already returns logical Indic order.
+- **Garbled text recovery** — PDFs with a broken ToUnicode map (text stored
+  as private-use-area codes) are recovered from the embedded font's real
+  cmap (format 4/12 parser, PUA bases E000/F000/E100/F100). Lines that
+  cannot be recovered are flagged **KHARAB LINE** with a banner, jump
+  button and retype-and-Save path — never silent garbage.
+- **Pure-copy Save** — edits apply via PyMuPDF redaction + insert in the
+  **original font** at the original origin / size / colour. Page size,
+  page count and images stay intact; untouched lines stay identical.
+  If the original font cannot be reused (e.g. a subset font that yields
+  `\x00` codes) it falls back to a standard font at the same size/colour
+  and **reports the fallback** in the Save result.
+- **AI fix for KHARAB lines (optional)** — per-line and "fix all" buttons
+  suggest corrections from the surrounding clean text. The user checks the
+  suggestion, then Saves. Active only when `LLM_API_KEY` is set; otherwise
+  the buttons are hidden with a short note. No key is hardcoded.
+- **Three ways to get the file** — Download (share-sheet first, then a real
+  tappable link in the Download help panel), Share, and Print
+  (`window.print()` → "Save as PDF"; the print sheet contains only the
+  PDF pages, not the app UI). Built for Android WebViews, where synthetic
+  anchor clicks and `display:none` file inputs silently fail.
+- **Privacy** — files live in server memory only for processing. Nothing
+  is written to disk, stored, or published.
+
+## Stack
+
+- Python 3.12, Flask, gunicorn (single process — frontend + API together)
+- PyMuPDF 1.28.2 (extraction + editing), pdfplumber 0.11.11 (coverage
+  cross-check), pypdf 7.3.1 (readability cross-check), pdfminer.six
+  20260107 (fallback extraction)
+
+> **Version note:** PyMuPDF 1.28.6 does not exist on PyPI — 1.28.2 is the
+> latest 1.x release there (the series then jumps to 2.x). 1.28.2 is the
+> same 1.28 engine line, so it is pinned here.
+
+## Run locally
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python app.py        # http://localhost:5000
+```
+
+Optional: `LLM_API_KEY=... LLM_BASE_URL=https://api.openai.com/v1 LLM_MODEL=gpt-4o-mini`
+to enable the AI fix (OpenAI-compatible chat-completions API).
+
+## Deploy on Render (public link)
+
+1. Push this repo to GitHub (it is the `pdf-edit-master` repo).
+2. Render Dashboard → **New → Blueprint** → connect the repo.
+   Render reads `render.yaml` and creates one **free** Python web service
+   (`pdf-edit-master`): build `pip install -r requirements.txt`, start
+   `gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120`.
+3. Or manually: **New → Web Service** → same repo → Runtime `Python` →
+   same build/start commands → Environment `Python 3.12`.
+4. Optional env vars in Render → Environment: `LLM_API_KEY` (secret, only
+   if you want the AI fix), `LLM_BASE_URL`, `LLM_MODEL`.
+5. Open the service URL — that is the public link.
+
+Notes:
+- **Free tier**: 512 MB RAM, spins down after inactivity (first load after
+  idle takes ~30–60 s). Sessions are in-memory, so a spin-down or restart
+  clears the currently open PDF — upload again.
+- **No Render API key is needed** for the dashboard deploy above. Deploying
+  from the command line / API would need one (not included here).
+
+## API (for reference)
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/` | Frontend |
+| GET | `/api/config` | `{ai_enabled, max_pages, max_mb}` |
+| POST | `/api/upload` | multipart `file` → extraction result |
+| GET | `/api/page/<sid>/<n>` | PNG preview of page n (150 dpi) |
+| POST | `/api/save` | `{session_id, edits:{line_id: text}}` |
+| GET | `/api/download/<sid>` | current PDF bytes (edited if saved) |
+| POST | `/api/ai-fix` | `{session_id, line_ids:[...]}` (needs key) |
+| GET | `/api/health` | `{ok: true}` |
+
+## Honest limits
+
+- **No OCR** — scanned / photo PDFs have no text layer and cannot be read.
+- Broken-ToUnicode text whose glyph scheme is not PUA+glyph-id cannot be
+  auto-recovered; those lines land on the KHARAB LINE retype path, and the
+  AI fix on pure garbage is a best-guess suggestion to check first.
+- Edited Devanagari in subset-font PDFs may fall back to a standard font;
+  the Save result always says so when it happens.

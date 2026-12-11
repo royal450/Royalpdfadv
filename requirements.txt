@@ -1,0 +1,11 @@
+# PDF Edit Master — Render (free web service) dependencies.
+# Versions pinned to what was installed + verified locally on 2026-12-11.
+# NOTE: PyMuPDF 1.28.6 does not exist on PyPI (1.28.2 is the latest 1.x
+# release there; after that the series jumps to 2.x). 1.28.2 is the
+# same 1.28 engine line the live tool uses, so it is pinned here.
+Flask==3.1.0
+gunicorn==23.0.0
+PyMuPDF==1.28.2
+pdfplumber==0.11.11
+pypdf==7.3.1
+pdfminer.six==20260107
