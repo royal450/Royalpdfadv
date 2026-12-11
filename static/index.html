@@ -12,6 +12,9 @@
     --green-bg:#e6f6e8; --green-text:#1d6b2f;
   }
   *{box-sizing:border-box}
+  /* .bottom-bar sets display:flex, jo UA ke [hidden]{display:none} ko
+     daba deta tha — empty screen par bhi view bar dikhta tha. */
+  [hidden]{display:none !important}
   html,body{margin:0;padding:0;background:var(--bg);color:#1c1c22;
     font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
   button{font-family:inherit;cursor:pointer}
@@ -108,6 +111,16 @@
   .empty-note{background:var(--card);border:1px solid var(--line);border-radius:12px;
     padding:20px;text-align:center;color:var(--muted);line-height:1.6}
 
+  /* ---- restore card (auto-save) ---- */
+  .restore-card{background:var(--card);border:1.5px solid var(--accent);border-radius:16px;
+    padding:18px;margin-top:12px;text-align:left}
+  .restore-card h2{font-size:16px;margin:0 0 6px}
+  .restore-card .meta{font-size:13.5px;color:var(--muted);line-height:1.6;margin:0 0 14px;word-break:break-word}
+  .restore-card .row{display:flex;gap:8px;flex-wrap:wrap}
+  .restore-card .fine{font-size:12px;color:var(--muted);margin:10px 0 0}
+  .autosave-note{font-size:12.5px;color:var(--muted);margin:0 0 10px}
+  .autosave-state{font-size:12.5px;color:var(--green-text);text-align:center;min-height:16px;margin:0 0 8px}
+
   /* ---- download help panel ---- */
   .help{position:fixed;left:12px;right:12px;bottom:12px;z-index:60;background:var(--card);
     border:1px solid var(--line);border-radius:14px;padding:16px;
@@ -192,6 +205,15 @@
         <li>File server par store nahi hoti — sirf memory me process hoti hai.</li>
       </ul>
     </div>
+    <div class="restore-card" id="restoreCard" hidden>
+      <h2>Pichla kaam mila</h2>
+      <p class="meta" id="restoreMeta"></p>
+      <div class="row">
+        <button class="btn-red" id="restoreBtn">Pichla kaam wapas lao</button>
+        <button class="btn-big btn-outline" id="restoreDiscard" style="flex:0 0 auto;padding:12px 18px">Hatao</button>
+      </div>
+      <p class="fine">Ye copy sirf tumhare phone me hai, server par nahi.</p>
+    </div>
   </div>
 
   <!-- view screen -->
@@ -208,6 +230,7 @@
   <!-- edit screen -->
   <div id="screenEdit" hidden>
     <p class="strip" id="editStrip"></p>
+    <p class="autosave-note">Auto-save on hai — kaam tumhare phone me save ho raha hai.</p>
     <div id="kharabBanner" class="banner" hidden>
       <div id="kharabText"></div>
       <div class="row">
@@ -238,6 +261,7 @@
 <!-- edit save bar -->
 <div class="save-bar" id="saveBar" hidden>
   <div class="count" id="changeCount">Koi change nahi</div>
+  <div class="autosave-state" id="autoSaveState"></div>
   <button class="btn-big btn-accent" id="btnSave" disabled>Save — PDF me lagao</button>
   <p class="hint">Save ke baad bhi Edit phir se kholkar kabhi bhi dobara badal sakte ho.</p>
 </div>
@@ -330,6 +354,7 @@ $("#fileOpen").addEventListener("change", async (e) => {
       page: 0, zoom: 100, changes: {},
     });
     buildPrintSheet();
+    autosaveUpload(f, d);
     $("#fileStrip").innerHTML = `<b>${esc(state.filename)}</b> • ${d.page_count} page • ${d.lines.length} lines` +
       (d.recovered_count ? ` • ${d.recovered_count} line auto-theek hui` : "");
     if (d.broken_count) toast(`${d.broken_count} kharab line mili — Edit me AI se theek karo ya haath se likho.`, 5000);
@@ -408,6 +433,7 @@ function renderEdit(){
         if (ta.value === orig) { delete state.changes[ln.id]; row.classList.remove("changed"); }
         else { state.changes[ln.id] = ta.value; row.classList.add("changed"); }
         updateSaveBar();
+        scheduleAutosaveEdits();
       });
       body.appendChild(ta);
       const meta = document.createElement("div");
@@ -472,6 +498,7 @@ async function aiFix(ids){
       n++;
     }
     updateSaveBar();
+    scheduleAutosaveEdits();
     toast(n ? `${n} line ka AI suggestion lag gaya — check karke Save karo.` : "AI koi suggestion nahi de paya — haath se likhkar Save karo.");
   }catch(err){ toast(err.message || "AI fix nahi ho paya."); }
 }
@@ -498,6 +525,7 @@ $("#btnSave").onclick = async () => {
     if (rep.errors && rep.errors.length) msg += " " + rep.errors[0];
     toast(msg, 6000);
     showMode("view");
+    autosaveAfterSave(d);
   }catch(err){ toast(err.message || "Save nahi ho paya."); }
   finally{ busy(false); }
 };
@@ -584,7 +612,200 @@ $("#btnNew").onclick = () => {
   location.reload();
 };
 
+/* ---------- auto-save / restore (IndexedDB, sirf is phone me) ----------
+   Server session khatam ho jaye, service so jaye ya tab band ho jaye —
+   kaam phone ke browser me saved rehta hai. Server par kuch extra store
+   nahi hota; restore purane /api/upload + /api/save se hi hota hai. */
+const IDB_DB = "pdf-edit-master", IDB_STORE = "work", IDB_KEY = "current";
+let idbPromise = null, idbUnavailable = false, autoSaveWarned = false;
+
+function idbOpen(){
+  if (idbUnavailable) return Promise.resolve(null);
+  if (!idbPromise){
+    idbPromise = new Promise((resolve) => {
+      if (!("indexedDB" in window)){ idbUnavailable = true; return resolve(null); }
+      let req;
+      try{ req = indexedDB.open(IDB_DB, 1); }
+      catch(e){ idbUnavailable = true; return resolve(null); }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE, {keyPath: "key"});
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => { idbUnavailable = true; resolve(null); };
+      req.onblocked = () => resolve(null);
+    });
+  }
+  return idbPromise;
+}
+async function idbStore(mode){
+  const db = await idbOpen();
+  if (!db) return null;
+  try{ return db.transaction(IDB_STORE, mode).objectStore(IDB_STORE); }
+  catch(e){ return null; }
+}
+function idbReq(req){
+  return new Promise((resolve) => {
+    req.onsuccess = () => resolve({ok: true, value: req.result});
+    req.onerror = () => resolve({ok: false, value: null, error: req.error});
+  });
+}
+async function idbGetWork(){
+  try{
+    const store = await idbStore("readonly");
+    if (!store) return null;
+    const r = await idbReq(store.get(IDB_KEY));
+    return r.ok ? (r.value || null) : null;
+  }catch(e){ return null; }
+}
+async function idbSaveWork(partial){
+  try{
+    const cur = (await idbGetWork()) || {};
+    const clean = {};
+    for (const [k, v] of Object.entries(partial || {})){
+      if (v !== undefined) clean[k] = v;
+    }
+    const rec = Object.assign({}, cur, clean, {key: IDB_KEY, updatedAt: clean.updatedAt || Date.now()});
+    const store = await idbStore("readwrite");
+    if (!store) return false;
+    const r = await idbReq(store.put(rec));
+    if (!r.ok) throw r.error || new Error("put failed");
+    return true;
+  }catch(e){
+    if (e && e.name === "QuotaExceededError" && !autoSaveWarned){
+      autoSaveWarned = true;
+      toast("Auto-save nahi ho paya (phone storage full) — Download karke file bacha lo", 6000);
+    }
+    return false;
+  }
+}
+async function idbClearWork(){
+  try{
+    const store = await idbStore("readwrite");
+    if (!store) return;
+    await idbReq(store.delete(IDB_KEY));
+  }catch(e){ /* ignore */ }
+}
+
+function fmtTime(ts){
+  if (!ts) return "";
+  const d = new Date(ts);
+  const hhmm = d.toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"});
+  return d.toDateString() === new Date().toDateString()
+    ? "aaj " + hhmm
+    : d.toLocaleDateString("en-GB", {day: "2-digit", month: "short"}) + ", " + hhmm;
+}
+function setAutoSaveState(ts){
+  const el = $("#autoSaveState");
+  if (!el) return;
+  el.textContent = ts ? `Saved ✓ ${new Date(ts).toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"})}` : "";
+}
+
+/* upload ke baad: original PDF + lines + page count save karo */
+async function autosaveUpload(file, d){
+  const ok = await idbSaveWork({
+    filename: d.filename, originalPdf: file, editedPdf: null,
+    lines: d.lines, pageCount: d.page_count, edits: {},
+    version: d.version || 0, updatedAt: Date.now(),
+  });
+  if (ok) setAutoSaveState(Date.now());
+}
+
+/* har TXT edit ke 500ms baad: current edits map save karo */
+let autosaveTimer = null;
+function scheduleAutosaveEdits(){
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveEdits, 500);
+}
+async function autosaveEdits(){
+  if (!state.sid) return;
+  const ok = await idbSaveWork({edits: Object.assign({}, state.changes), updatedAt: Date.now()});
+  if (ok) setAutoSaveState(Date.now());
+}
+
+/* Save ke baad: latest edited PDF bytes bhi save karo, edits clear karo */
+async function autosaveAfterSave(d){
+  let editedBlob = null;
+  try{
+    const res = await fetch(downloadUrl());
+    if (res.ok) editedBlob = await res.blob();
+  }catch(e){ /* network fail — purana record rehne do */ }
+  const partial = {edits: {}, lines: d.lines, pageCount: d.page_count, version: d.version, updatedAt: Date.now()};
+  if (editedBlob) partial.editedPdf = editedBlob;
+  const ok = await idbSaveWork(partial);
+  if (ok) setAutoSaveState(Date.now());
+}
+
+/* ---------- restore card ---------- */
+async function checkRestore(){
+  const card = $("#restoreCard");
+  let rec = null;
+  try{ rec = await idbGetWork(); }catch(e){ rec = null; }
+  if (!rec || !rec.originalPdf){ card.hidden = true; return; }
+  const n = Object.keys(rec.edits || {}).length;
+  let meta = `<b>${esc(rec.filename || "PDF")}</b><br>Aakhri save: ${fmtTime(rec.updatedAt)}` +
+    ` • ${rec.pageCount || "?"} page • ${rec.lines ? rec.lines.length : "?"} lines`;
+  if (n) meta += ` • ${n} change abhi Save nahi hue`;
+  if (rec.editedPdf) meta += " • edited version bhi saved hai";
+  $("#restoreMeta").innerHTML = meta;
+  card.hidden = false;
+}
+
+$("#restoreDiscard").onclick = async () => {
+  await idbClearWork();
+  $("#restoreCard").hidden = true;
+  toast("Saved kaam hata diya.");
+};
+
+$("#restoreBtn").onclick = async () => {
+  const rec = await idbGetWork();
+  if (!rec || !rec.originalPdf){ toast("Koi saved kaam nahi mila."); return; }
+  busy(true);
+  try{
+    /* Hamesha newest saved bytes upload karo: Save ke baad ke edits
+       sirf editedPdf me hote hain — original upload karne se woh kho
+       jate. Pending edits hamesha newest bytes ki line ids se match
+       karte hain (ids deterministic hain: p{page}l{index}). */
+    const bytes = rec.editedPdf || rec.originalPdf;
+    const fd = new FormData();
+    fd.append("file", bytes, rec.filename || "restored.pdf");
+    const r = await fetch("/api/upload", {method: "POST", body: fd});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Upload nahi ho paya.");
+    Object.assign(state, {
+      sid: d.session_id, filename: d.filename, pages: d.pages, lines: d.lines,
+      pageCount: d.page_count, version: d.version || 0,
+      edited: !!rec.editedPdf, page: 0, zoom: 100, changes: {},
+    });
+    buildPrintSheet();
+    $("#fileStrip").innerHTML = `<b>${esc(state.filename)}</b> • ${d.page_count} page • ${d.lines.length} lines` +
+      (d.recovered_count ? ` • ${d.recovered_count} line auto-theek hui` : "");
+    const edits = rec.edits || {};
+    if (Object.keys(edits).length){
+      const r2 = await fetch("/api/save", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session_id: state.sid, edits})});
+      const d2 = await r2.json();
+      if (!r2.ok) throw new Error(d2.error || "Edits wapas nahi lag paye.");
+      state.lines = d2.lines; state.version = d2.version; state.edited = true; state.changes = {};
+      buildPrintSheet();
+      const applied = (d2.report && d2.report.applied) || 0;
+      if (applied < Object.keys(edits).length)
+        toast("Kuch edits wapas nahi lag paye — Edit me check kar lo.", 5000);
+      await autosaveAfterSave(d2);
+    } else {
+      await idbSaveWork({editedPdf: bytes, edits: {}, lines: state.lines, pageCount: state.pageCount, updatedAt: Date.now()});
+    }
+    $("#restoreCard").hidden = true;
+    showMode("edit");
+    toast("Pichla kaam wapas aa gaya.");
+  }catch(err){
+    toast((err && err.message) || "Restore nahi ho paya — saved copy abhi bhi phone me hai, dobara try karo.", 6000);
+  }finally{ busy(false); }
+};
+
 loadConfig();
+checkRestore();
 </script>
 </body>
 </html>
