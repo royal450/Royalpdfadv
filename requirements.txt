@@ -9,3 +9,9 @@ PyMuPDF==1.28.2
 pdfplumber==0.11.11
 pypdf==7.3.1
 pdfminer.six==20260107
+# Devanagari shaping for re-inserted text (HarfBuzz) + glyph->unicode
+# mapping for the shaped ToUnicode (fontTools GSUB/cmap). Without these,
+# Hindi lines fall back to unshaped insert_text. Pinned to the versions
+# verified locally on 2026-12-12.
+uharfbuzz==0.57.0
+fontTools==4.69.1

@@ -21,9 +21,12 @@ Behaviour (rebuilt from the documented behaviour of the live tool):
 - Files are handled in memory only; nothing is written to disk.
 """
 
+import functools
+import itertools
 import os
 import re
 import struct
+import unicodedata
 
 try:
     import pymupdf as fitz  # PyMuPDF >= 1.24 (preferred import)
@@ -298,6 +301,10 @@ def _extract_page_lines(doc, page, pno, font_maps):
                         "size": sp["size"],
                         "font": sp["font"],
                         "color": sp["color"],
+                        # Position in the content stream (dict order).
+                        # Shaped-insert fragments overlap in x, so their
+                        # logical order is the stream order, not x order.
+                        "stream": len(spans),
                     }
                 )
     if not spans:
@@ -339,12 +346,26 @@ def _extract_page_lines(doc, page, pno, font_maps):
 
     lines = []
     for _y0, group in visual:
-        group.sort(key=lambda s: s["bbox"][0])
+        # Order spans in the line. Non-overlapping spans read
+        # left-to-right (table columns). But spans that OVERLAP in x
+        # are fragments of one shaped line (a pre-base matra split off
+        # by MuPDF); their x order is the visual order, not the logical
+        # one — e.g. 'क्रिया' fragments as 'क्र' + 'िया', and x-sorting
+        # gives 'ियाक्र'. Overlapping spans therefore keep their
+        # content-stream order, which is the logical order.
+        def _span_cmp(a, b):
+            ax0, ax1 = a["bbox"][0], a["bbox"][2]
+            bx0, bx1 = b["bbox"][0], b["bbox"][2]
+            if ax0 < bx1 and bx0 < ax1:
+                return (a["stream"] > b["stream"]) - (a["stream"] < b["stream"])
+            return (ax0 > bx0) - (ax0 < bx0)
+
+        group.sort(key=functools.cmp_to_key(_span_cmp))
         # Merge spans left-to-right. A gap wider than 0.9em is a column
         # break (table columns stay separate); a tiny gap is letter
         # spacing (join with no space); a normal gap is one space.
         cur = None
-        for sp in group:
+        for idx, sp in enumerate(group):
             size = sp["size"]
             if cur is None:
                 cur = {
@@ -358,8 +379,11 @@ def _extract_page_lines(doc, page, pno, font_maps):
                     "recovered": sp["recovered"],
                 }
                 continue
-            prev = cur["spans"][-1]
-            gap = sp["bbox"][0] - prev["bbox"][2]
+            # Gap vs the line's overall right edge (not just the previous
+            # span): a shaped-insert fragment (e.g. a pre-base matra)
+            # sits INSIDE the line's x-range, so it must join with no
+            # space instead of tripping the 0.9em column break.
+            gap = sp["bbox"][0] - cur["bbox"][2]
             if gap > 0.9 * size:
                 lines.append(cur)
                 cur = {
@@ -373,7 +397,18 @@ def _extract_page_lines(doc, page, pno, font_maps):
                     "recovered": sp["recovered"],
                 }
             else:
+                # A shaped Devanagari insert emits a consonant before
+                # its pre-base matra in stream order, so a later span
+                # can start to the LEFT of this one and fill the gap
+                # (e.g. 'न' at 149.45 while the 'ि' span starts at
+                # 145.83). If any not-yet-merged span covers the gap,
+                # it is not a word space — join with no space.
                 joiner = " " if gap > 0.15 * size else ""
+                if joiner == " ":
+                    for later in group[idx + 1:]:
+                        if later["bbox"][0] < sp["bbox"][0] and later["bbox"][2] > cur["bbox"][2]:
+                            joiner = ""
+                            break
                 cur["text"] += joiner + sp["text"]
                 cur["spans"].append(sp)
                 cur["bbox"][0] = min(cur["bbox"][0], sp["bbox"][0])
@@ -641,14 +676,27 @@ def extract_document(pdf_bytes):
 _FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
 _NOTO_DEV_REG = os.path.join(_FONTS_DIR, "NotoSansDevanagari-Regular.ttf")
 _NOTO_DEV_BOLD = os.path.join(_FONTS_DIR, "NotoSansDevanagari-Bold.ttf")
+# General Latin fallback: Noto Sans covers the punctuation Helvetica
+# cannot round-trip (• – — … € ™ † ‡ ‹ › ‚ „, curly quotes) plus all
+# Latin/Greek/Cyrillic. Used only for chars no earlier candidate covers.
+_NOTO_SANS_REG = os.path.join(_FONTS_DIR, "NotoSans-Regular.ttf")
+_NOTO_SANS_BOLD = os.path.join(_FONTS_DIR, "NotoSans-Bold.ttf")
 _cmap_coverage_cache = {}
 _noto_coverage_cache = None
+_noto_sans_coverage_cache = None
 
 
 def _latin1_ok(text):
-    """True if every char is encodable in WinAnsi (Base-14 fonts)."""
+    """True if every char is encodable in strict Latin-1 (Base-14 fonts).
+
+    NOTE: this must be ISO-8859-1, NOT cp1252. cp1252 also encodes the
+    0x80-0x9F window (• – — … € ™ † ‡ ‹ › ‚ „ and curly quotes), but
+    PyMuPDF's Base-14 insert maps those through StandardEncoding, where
+    they come back on extraction as U+00B7 middle dot — the dots bug.
+    Latin-1 (U+0000-U+00FF) is exactly the range Helvetica round-trips.
+    """
     try:
-        text.encode("cp1252")
+        text.encode("iso-8859-1")
         return True
     except (UnicodeEncodeError, LookupError):
         return False
@@ -695,16 +743,43 @@ def _noto_dev_path(bold):
     return path if os.path.exists(path) else None
 
 
+def _noto_sans_covers(text):
+    """True if the bundled Noto Sans covers every char."""
+    global _noto_sans_coverage_cache
+    if _noto_sans_coverage_cache is None:
+        _noto_sans_coverage_cache = set()
+        for path in (_NOTO_SANS_REG, _NOTO_SANS_BOLD):
+            if os.path.exists(path):
+                try:
+                    with open(path, "rb") as fh:
+                        _noto_sans_coverage_cache |= set(
+                            parse_cmap_glyph_to_unicode(fh.read()).values()
+                        )
+                except Exception:
+                    pass
+    return bool(_noto_sans_coverage_cache) and all(
+        ord(c) in _noto_sans_coverage_cache for c in text
+    )
+
+
+def _noto_sans_path(bold):
+    path = _NOTO_SANS_BOLD if bold else _NOTO_SANS_REG
+    return path if os.path.exists(path) else None
+
+
 def _font_covers(kind, key, text):
     """Can this candidate font render `text`? kind is one of
     'orig14' (Base-14 name), 'origbuf' (embedded font buffer),
-    'noto' (bundled Devanagari TTF path) or 'helv'."""
+    'noto' (bundled Devanagari TTF path), 'sans' (bundled Noto Sans
+    TTF path) or 'helv'."""
     if kind in ("orig14", "helv"):
         return _latin1_ok(text)
     if kind == "origbuf":
         return _buffer_covers(key, text)
     if kind == "noto":
         return _noto_dev_covers(text)
+    if kind == "sans":
+        return _noto_sans_covers(text)
     return False
 
 
@@ -731,7 +806,12 @@ def _plan_insert_runs(page, doc, line, new_text):
     except Exception:
         buf = None
     noto_path = _noto_dev_path(bold)
+    sans_path = _noto_sans_path(bold)
 
+    # Order matters: original font first (pure copy), then the bundled
+    # Devanagari font, then the general Latin fallback for punctuation
+    # Helvetica cannot round-trip (• – — … € ™ …), then Helvetica last
+    # (strict Latin-1 only — see _latin1_ok).
     candidates = []
     if base14:
         candidates.append(("orig14", base14))
@@ -739,18 +819,32 @@ def _plan_insert_runs(page, doc, line, new_text):
         candidates.append(("origbuf", buf))
     if noto_path:
         candidates.append(("noto", noto_path))
+    if sans_path:
+        candidates.append(("sans", sans_path))
     candidates.append(("helv", "helv"))
 
     runs = []
     for ch in new_text:
         placed = False
+        dev = _is_devanagari(ch)
         if runs:
             run = runs[-1]
-            if _font_covers(run["kind"], run["key"], run["text"] + ch):
-                run["text"] += ch
-                placed = True
+            # A Devanagari char must go in a shaped (noto) run:
+            # insert_text cannot shape it, so extending an
+            # original-font run would render it unshaped.
+            if not (dev and run["kind"] != "noto"):
+                if _font_covers(run["kind"], run["key"], run["text"] + ch):
+                    run["text"] += ch
+                    placed = True
         if not placed:
-            for kind, key in candidates:
+            cands = candidates
+            if dev and noto_path:
+                # noto first for Devanagari (shaped insert, not the
+                # original font — the original cannot be shaped).
+                cands = [("noto", noto_path)] + [
+                    c for c in candidates if c[0] != "noto"
+                ]
+            for kind, key in cands:
                 if _font_covers(kind, key, ch):
                     runs.append({"text": ch, "kind": kind, "key": key})
                     placed = True
@@ -771,6 +865,9 @@ def _ensure_run_font(page, run):
     if kind == "noto":
         bold = "Bold" in os.path.basename(key)
         fname = "NotoDev-Bold" if bold else "NotoDev"
+    elif kind == "sans":
+        bold = "Bold" in os.path.basename(key)
+        fname = "NotoSans-Bold" if bold else "NotoSans"
     else:  # origbuf
         fname = f"F{abs(hash(key)) % 100000}"
     try:
@@ -780,7 +877,7 @@ def _ensure_run_font(page, run):
     except Exception:
         pass
     try:
-        if kind == "noto":
+        if kind in ("noto", "sans"):
             page.insert_font(fontname=fname, fontfile=key)
         else:
             page.insert_font(fontname=fname, fontbuffer=key)
@@ -796,9 +893,229 @@ def _measure_font(run):
     kind, key = run["kind"], run["key"]
     if kind in ("orig14", "helv"):
         return fitz.Font(key)
-    if kind == "noto":
+    if kind in ("noto", "sans"):
         return fitz.Font(fontfile=key)
     return fitz.Font(fontbuffer=key)
+
+
+# --- HarfBuzz shaping for Devanagari re-insertion -----------------------
+# PyMuPDF's insert_text does NOT shape complex text: a Devanagari line
+# re-inserted through it renders unshaped (i-matras drop, conjuncts
+# don't form) even though its text layer is correct. So Devanagari
+# ("noto") runs are inserted shaped: uharfbuzz lays the glyphs out,
+# each glyph is written with its own Tm at its visual position, and a
+# custom ToUnicode (bfchar, built from the font's real cmap + GSUB via
+# glyphmap.py) maps every shaped glyph back to the logical characters
+# it draws — including GSUB-only glyphs (ligatures, matra variants)
+# that have no Unicode in the font's own cmap. Glyphs are emitted in
+# LOGICAL order (clusters in order, glyphs within a cluster in the
+# order whose mapped texts concatenate to the cluster's text), so
+# extraction returns the logical string; MuPDF may still split the
+# line into fragments at the pre-base matra jumps, but
+# _extract_page_lines re-merges fragments on the same baseline.
+_glyph_map_cache = {}
+
+
+def _glyph_map_for_font(font_path):
+    """{glyph id: logical text} for a font file (cached). Raises
+    ValueError if the shaping libraries are not installed."""
+    got = _glyph_map_cache.get(font_path)
+    if got is not None:
+        return got
+    try:
+        import glyphmap
+    except ImportError as exc:
+        raise ValueError(
+            "Shaping library nahi mili (glyphmap/fontTools) — Hindi line "
+            "save nahi ho payi."
+        ) from exc
+    mapping, _names = glyphmap.build_glyph_unicode_map(font_path)
+    _glyph_map_cache[font_path] = mapping
+    return mapping
+
+
+def _shape_run_glyphs(text, font_path):
+    """HarfBuzz-shape `text` (NFC) in the font at font_path.
+
+    Returns (ordered_glyphs, total_width_units, upem) or None if the
+    run cannot be shaped faithfully (unmapped glyph, or a cluster whose
+    glyphs cannot be ordered to reproduce its text — e.g. the rare
+    र + ृ sequence). ordered_glyphs is in LOGICAL emission order, each
+    with gid / vis_x / y_off (font units, visual positions)."""
+    try:
+        import uharfbuzz as hb
+    except ImportError as exc:
+        raise ValueError(
+            "Shaping library nahi mili (uharfbuzz) — Hindi line save nahi "
+            "ho payi."
+        ) from exc
+    gid_to_text = _glyph_map_for_font(font_path)
+    with open(font_path, "rb") as fh:
+        data = fh.read()
+    face = hb.Face(data)
+    upem = face.upem
+    font = hb.Font(face)
+    font.scale = (upem, upem)
+    buf = hb.Buffer()
+    buf.add_str(text)
+    buf.guess_segment_properties()
+    hb.shape(font, buf)
+    glyphs = []
+    for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
+        glyphs.append(
+            {
+                "gid": info.codepoint,
+                "cluster": info.cluster,
+                "x_adv": pos.x_advance,
+                "x_off": pos.x_offset,
+                "y_off": pos.y_offset,
+            }
+        )
+    x = 0.0
+    for gl in glyphs:
+        gl["vis_x"] = x + gl["x_off"]
+        x += gl["x_adv"]
+    total_units = x
+    clusters = sorted({g["cluster"] for g in glyphs})
+    ordered = []
+    for ci, cstart in enumerate(clusters):
+        cend = clusters[ci + 1] if ci + 1 < len(clusters) else len(text)
+        want = text[cstart:cend]
+        members = [g for g in glyphs if g["cluster"] == cstart]
+        texts = []
+        for g in members:
+            t = gid_to_text.get(g["gid"])
+            if t is None:
+                return None
+            texts.append(t)
+        found = None
+        for perm in itertools.permutations(range(len(members))):
+            if "".join(texts[i] for i in perm) == want:
+                found = perm
+                break
+        if found is None:
+            return None
+        for i in found:
+            ordered.append(members[i])
+    return ordered, total_units, upem
+
+
+def _hex_to_text(hexstr):
+    """Decode a ToUnicode hex value (UTF-16BE code units) to a string."""
+    raw = bytes.fromhex(hexstr)
+    out = []
+    for i in range(0, len(raw) - 1, 2):
+        out.append(chr((raw[i] << 8) | raw[i + 1]))
+    return "".join(out)
+
+
+def _tounicode_map(cmap_text):
+    """Parse a ToUnicode CMap stream into {glyph id: unicode string}."""
+    out = {}
+    for sec, end in (("beginbfrange", "endbfrange"), ("beginbfchar", "endbfchar")):
+        s0 = cmap_text.find(sec)
+        s1 = cmap_text.find(end, s0) if s0 >= 0 else -1
+        if s0 < 0 or s1 < 0:
+            continue
+        body = cmap_text[s0:s1]
+        if sec == "beginbfrange":
+            for a, b, c in re.findall(
+                r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]+)>",
+                body,
+            ):
+                lo, hi = int(a, 16), int(b, 16)
+                start = _hex_to_text(c)
+                # bfrange values advance by one codepoint per gid
+                # (single-codepoint values in these fonts).
+                base = ord(start[0]) if start else 0
+                for gid in range(lo, hi + 1):
+                    out[gid] = chr(base + (gid - lo)) + start[1:]
+        else:
+            for g, t in re.findall(
+                r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]+)>", body
+            ):
+                out[int(g, 16)] = _hex_to_text(t)
+    return out
+
+
+def _extend_tounicode(doc, page, fontname, mapping):
+    """Add bfchar entries for {gid: text} to `fontname`'s ToUnicode on
+    this page. Entries are added even when the gid is already mapped
+    there, if the mapped text differs: a later bfchar overrides an
+    earlier bfrange, and the font's own cmap maps nukta ligatures to
+    the precomposed codepoint (U+095D) while the input text (and the
+    glyph map) use the decomposed form — without the override the
+    extraction comes back in the other normalisation and verification
+    fails. No-op if the font has no ToUnicode."""
+    for f in page.get_fonts(full=True):
+        if f[4] != fontname:
+            continue
+        try:
+            fdict = doc.xref_object(f[0])
+        except Exception:
+            return
+        m = re.search(r"/ToUnicode\s+(\d+)\s+0\s+R", fdict)
+        if not m:
+            return
+        tx = int(m.group(1))
+        try:
+            old = doc.xref_stream(tx).decode("latin-1")
+        except Exception:
+            return
+        existing = _tounicode_map(old)
+        new = {
+            g: t
+            for g, t in mapping.items()
+            if t and existing.get(g) != t
+        }
+        if not new:
+            return
+        bf = f"{len(new)} beginbfchar\n" + "\n".join(
+            f"<{gid:04X}> <{''.join(f'{ord(c):04X}' for c in ustr)}>"
+            for gid, ustr in sorted(new.items())
+        ) + "\nendbfchar\n"
+        idx = old.rfind("endcmap")
+        if idx < 0:
+            return
+        doc.update_stream(tx, (old[:idx] + bf + old[idx:]).encode("latin-1"))
+        return
+
+
+def _insert_shaped_run(page, doc, fontname, font_path, text, origin, size, color):
+    """Insert one Devanagari run with HarfBuzz shaping.
+
+    Returns the shaped width in points. Raises ValueError if the run
+    cannot be shaped faithfully — the caller must then skip the edit
+    BEFORE redacting, so the original text survives intact.
+    """
+    nfc = unicodedata.normalize("NFC", text)
+    shaped = _shape_run_glyphs(nfc, font_path)
+    if shaped is None:
+        raise ValueError(
+            f"'{text}' ko shape nahi kiya ja sakta — line waisi ki waisi rakhi."
+        )
+    ordered, total_units, upem = shaped
+    x0, base_y = origin
+    h = page.rect.height
+    y_pdf = h - base_y
+    r, g, b = color
+    gid_to_text = _glyph_map_for_font(font_path)
+    # Glyphs that draw no character (the dummy mark anchor: zero-width,
+    # empty outline) are not emitted at all — emitting one would make
+    # the extractor fall back to its bare glyph id as a stray char.
+    ordered = [gl for gl in ordered if gid_to_text.get(gl["gid"])]
+    parts = ["\nq\nBT\n", f"/{fontname} {size} Tf {r:.3f} {g:.3f} {b:.3f} rg\n"]
+    for gl in ordered:
+        gx = x0 + gl["vis_x"] * size / upem
+        gy = y_pdf + gl["y_off"] * size / upem
+        parts.append(f"1 0 0 1 {gx:.2f} {gy:.2f} Tm <{gl['gid']:04X}> Tj\n")
+    parts.append("ET\nQ\n")
+    shape = page.new_shape()
+    shape.text_cont += "".join(parts)
+    shape.commit(overlay=True)
+    used = {gl["gid"]: gid_to_text[gl["gid"]] for gl in ordered}
+    _extend_tounicode(doc, page, fontname, used)
+    return total_units * size / upem
 
 
 def _insert_text_with_original_font(page, doc, line, new_text, plan=None):
@@ -825,17 +1142,83 @@ def _insert_text_with_original_font(page, doc, line, new_text, plan=None):
         fname = _ensure_run_font(page, run)
         if run["kind"] not in ("orig14", "origbuf"):
             used_orig = False
-        try:
-            w = _measure_font(run).text_length(run["text"], fontsize=size)
-        except Exception:
-            w = len(run["text"]) * size * 0.5
-        page.insert_text((x, origin[1]), run["text"], fontsize=size, fontname=fname, color=color)
+        if run["kind"] == "noto":
+            # Shaped Devanagari (HarfBuzz + per-glyph Tm + ToUnicode).
+            # Raises ValueError if the run cannot be shaped — the
+            # caller skips the edit and the original text survives.
+            w = _insert_shaped_run(
+                page, doc, fname, run["key"], run["text"], (x, origin[1]),
+                size, color,
+            )
+        else:
+            try:
+                w = _measure_font(run).text_length(run["text"], fontsize=size)
+            except Exception:
+                w = len(run["text"]) * size * 0.5
+            page.insert_text((x, origin[1]), run["text"], fontsize=size, fontname=fname, color=color)
         x += w
         total_w += w
     return used_orig, total_w
 
 
-def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
+def _redact_rect_for_line(line, line_by_id):
+    """Redaction rect for one text line, clamped to its neighbours.
+
+    PyMuPDF's redaction removes every character whose (em-box) bbox
+    intersects the rect, and MuPDF's char bboxes are the full em box
+    (ascent+descent), not the ink. Tightly-set lines therefore overlap:
+    the salary slip's title bbox [.., 74.13] reaches 1.9pt into the
+    subtitle's em box (top 72.25), so even an exact-bbox redaction of
+    the title deletes the subtitle. The rect is therefore clamped to
+    the nearest neighbour line above/below (same page, overlapping
+    x-range): it never crosses into a neighbour's em box, but it always
+    keeps the line's own baseline, so every one of its characters
+    (whose em box contains the baseline) is still removed.
+
+    The 0.5pt pad on all sides catches a zero-width mark
+    (chandrabindu/anusvara) sitting exactly on the bbox edge — proven:
+    redacting 'शुभकामनाएँ' with an exact rect left a stray 'ँ' on the
+    line above. The pad survives clamping (the clamp only trims the
+    side where a neighbour is actually within reach).
+    """
+    rect = fitz.Rect(*line["bbox"])
+    rect.x0 -= 0.5
+    rect.y0 -= 0.5
+    rect.x1 += 0.5
+    rect.y1 += 0.5
+    page_no = line["page"]
+    bx0, bx1 = line["bbox"][0], line["bbox"][2]
+    baseline = line["origin"][1]
+    prev_bottom = None
+    next_top = None
+    for other in line_by_id.values():
+        if other is line or other["page"] != page_no:
+            continue
+        if other.get("kind") != "text":
+            continue
+        ox0, ox1 = other["bbox"][0], other["bbox"][2]
+        if ox1 <= bx0 or ox0 >= bx1:
+            continue  # different column — cannot be hit by this rect
+        ob = other["bbox"]
+        o_base = other["origin"][1]
+        if o_base < baseline and (prev_bottom is None or ob[3] > prev_bottom):
+            prev_bottom = ob[3]
+        if o_base > baseline and (next_top is None or ob[1] < next_top):
+            next_top = ob[1]
+    if prev_bottom is not None:
+        rect.y0 = max(rect.y0, prev_bottom + 0.1)
+    if next_top is not None:
+        rect.y1 = min(rect.y1, next_top - 0.1)
+    # Safety net: the rect must still contain the baseline, or no
+    # character of this line would be removed at all.
+    if rect.y1 < baseline:
+        rect.y1 = baseline + 0.5
+    if rect.y0 > baseline:
+        rect.y0 = baseline - 0.5
+    return rect
+
+
+def apply_edits(pdf_bytes, line_by_id, edits, _depth=0, force=False):
     """Apply {line_id: new_text} edits to a PDF (pure copy).
 
     line_by_id: {id: line dict} from the extraction stored server-side.
@@ -844,6 +1227,12 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
     (one level), so the returned PDF never contains dots/garbage for a
     failed edit — the original text stays intact and the failure is
     reported, not hidden.
+
+    force=True (repair mode): edits whose new_text equals the current
+    text are NOT skipped — the line is redacted and re-inserted with
+    the same text, so a line rendered in a broken font gets rewritten
+    in a working one. The backstop retry keeps force, so one failed
+    line cannot silently drop the other repairs.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     applied = 0
@@ -855,7 +1244,7 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
         line = line_by_id.get(line_id)
         if line is None:
             continue
-        if new_text == line["text"]:
+        if new_text == line["text"] and not force:
             continue
         page = doc[line["page"]]
         kind = line["kind"]
@@ -893,7 +1282,11 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
                 except ValueError as exc:
                     errors.append(f"{line_id}: {exc}")
                     continue
-                rect = fitz.Rect(*line["bbox"])
+                # Neighbour-clamped redaction rect (see
+                # _redact_rect_for_line): 0.5pt pad catches a
+                # zero-width mark on the bbox edge, and the clamp keeps
+                # the rect out of a tightly-set neighbour's em box.
+                rect = _redact_rect_for_line(line, line_by_id)
                 page.add_redact_annot(rect)
                 page.apply_redactions()
                 if new_text.strip():
@@ -921,10 +1314,25 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
                             if fixed is not None and not _has_broken(fixed):
                                 got = fixed
                                 break
-                    norm = lambda s: re.sub(r"\s+", " ", s).strip()
+                    # Compare NFC-normalised: the input text may carry
+                    # nukta letters precomposed (U+095D) while the shaped
+                    # ToUnicode writes them decomposed (and vice versa) —
+                    # the same characters either way.
+                    norm = lambda s: re.sub(
+                        r"\s+", " ", unicodedata.normalize("NFC", s)
+                    ).strip()
+                    # A shaped Devanagari insert may be split by MuPDF
+                    # into fragments joined by newlines in the raw text
+                    # (pre-base matra jumps); whitespace-free compare
+                    # passes then, so no spurious redo is triggered.
+                    nospace = lambda s: re.sub(
+                        r"\s+", "", unicodedata.normalize("NFC", s)
+                    )
                     if not got or (
                         norm(new_text) not in norm(got)
                         and norm(got) not in norm(new_text)
+                        and nospace(new_text) not in nospace(got)
+                        and nospace(got) not in nospace(new_text)
                     ):
                         # Redo with the SAME capable-font plan — never a
                         # bare Helvetica redo: Helvetica cannot encode
@@ -952,6 +1360,9 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
         check = extract_document(out_bytes)
         by_id = {ln["id"]: ln for ln in check["lines"]}
         # Edited lines must contain the new text (search by page + text).
+        # Compare NFC-normalised: nukta letters may be precomposed in
+        # the input and decomposed in the shaped ToUnicode (same chars).
+        _nfc = lambda s: unicodedata.normalize("NFC", re.sub(r"\s+", " ", s).strip())
         for line_id, new_text in edits.items():
             if line_id not in edited_ids:
                 continue
@@ -960,9 +1371,7 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
                 continue
             page_lines = [ln for ln in check["lines"] if ln["page"] == line["page"]]
             joined = " ".join(ln["text"] for ln in page_lines)
-            if re.sub(r"\s+", " ", new_text).strip() not in re.sub(
-                r"\s+", " ", joined
-            ):
+            if _nfc(new_text) not in _nfc(joined):
                 verified = False
                 failed_ids.append(line_id)
         # Untouched lines must survive byte-identical in text.
@@ -976,8 +1385,9 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
                 new_texts.setdefault(ln["page"], []).append(ln["text"])
         for pno, texts in orig_texts.items():
             got = new_texts.get(pno, [])
+            got_nfc = [_nfc(t) for t in got]
             for t in texts:
-                if t not in got:
+                if _nfc(t) not in got_nfc:
                     collateral.append(t)
                     verified = False
     except Exception as exc:  # noqa: BLE001
@@ -994,7 +1404,7 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
         ]
         keep = {k: v for k, v in edits.items() if k not in set(failed_ids)}
         if keep:
-            rb, rr = apply_edits(pdf_bytes, line_by_id, keep, _depth=1)
+            rb, rr = apply_edits(pdf_bytes, line_by_id, keep, _depth=1, force=force)
             rr["errors"] = errors + failed_note + rr["errors"]
             return rb, rr
         return pdf_bytes, {
@@ -1017,3 +1427,49 @@ def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
     if applied == 0:
         return pdf_bytes, report
     return out_bytes, report
+
+
+def repair_document(pdf_bytes, line_by_id):
+    """Rewrite EVERY text line with its CURRENT text (pure copy).
+
+    For PDFs whose embedded font renders Devanagari broken (conjuncts
+    don't form, i-matras drop) even though the text layer is perfect:
+    re-inserting a line with the same text through _plan_insert_runs
+    puts Devanagari runs in the bundled Noto Sans Devanagari, so the
+    line renders correctly while the text content stays identical.
+
+    Only kind=="text" lines with non-empty text are rewritten; form
+    fields and annotations are left as-is (their text is not drawn by
+    this machinery). Empty lines are skipped, never redacted away.
+
+    Lines are rewritten right-to-left within each page (dict order
+    controls apply_edits): a re-inserted line can be slightly wider
+    than the original, spilling right into the next cell's box — if
+    that cell were redacted afterwards, the spill would be eaten. With
+    the rightmost line done first, no later redaction sits to the
+    right of an already-inserted line, so spills survive.
+
+    Per-line atomicity comes from apply_edits: a line that fails
+    verification is retried out on the original bytes by the backstop,
+    so it keeps its ORIGINAL rendering and the failure is reported —
+    a line is never left redacted-but-not-reinserted, and never dots.
+    Returns (new_pdf_bytes, report dict) in the /api/save shape.
+    """
+    text_lines = [
+        ln
+        for ln in line_by_id.values()
+        if ln.get("kind") == "text" and (ln.get("text") or "").strip()
+    ]
+    if not text_lines:
+        return pdf_bytes, {
+            "applied": 0,
+            "verified": True,
+            "fallbacks": 0,
+            "collateral_damaged": [],
+            "errors": [],
+        }
+    # Right-to-left per page (see note above); top-to-bottom rows are
+    # unaffected by horizontal spill, so page order alone is enough.
+    text_lines.sort(key=lambda ln: (ln["page"], -ln["bbox"][0]))
+    edits = {ln["id"]: ln["text"] for ln in text_lines}
+    return apply_edits(pdf_bytes, line_by_id, edits, force=True)

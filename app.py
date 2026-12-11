@@ -14,6 +14,8 @@ API:
   GET  /api/download/<sid>   -> current PDF bytes (edited if saved)
   GET  /api/csv/<sid>        -> CSV of the session's current lines
   POST /api/csv/<sid>        -> multipart CSV -> apply edits (save shape)
+  POST /api/repair/<sid>     -> re-insert every text line with its
+                                current text (fixes broken rendering)
   POST /api/ai-fix           -> {session_id, line_ids:[...]} (LLM, optional)
   GET  /api/health           -> {ok: true}
 
@@ -38,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover
     import fitz
 
-from engine import extract_document, apply_edits, MAX_PAGES, MAX_MB
+from engine import extract_document, apply_edits, repair_document, MAX_PAGES, MAX_MB
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = (MAX_MB + 5) * 1024 * 1024
@@ -182,22 +184,14 @@ def page_preview(sid, pno):
     return Response(png, mimetype="image/png")
 
 
-def _apply_edits_to_session(s, edits):
-    """Shared by /api/save and /api/csv: apply {line_id: text} to a
-    session, refresh its extraction. Returns (http_status, payload)."""
-    line_by_id = {ln["id"]: ln for ln in s["lines"]}
-    clean = {k: str(v) for k, v in edits.items() if k in line_by_id}
-    if not clean:
-        return 400, {"error": "Koi valid line nahi mili."}
-    try:
-        new_bytes, report = apply_edits(s["pdf"], line_by_id, clean)
-    except Exception as exc:  # noqa: BLE001
-        return 500, {"error": f"Save karte waqt dikkat: {exc}"}
+def _refresh_session(s, new_bytes, report):
+    """Store new PDF bytes in the session and re-extract, so the panel
+    reflects the saved/repaired PDF. Returns (http_status, payload)."""
     s["pdf"] = new_bytes
     s["edited"] = True
     s["version"] += 1
     s["previews"] = {}
-    # Re-extract so the panel reflects the saved PDF.
+    # Re-extract so the panel reflects the new PDF.
     try:
         result = extract_document(new_bytes)
         s["lines"] = result["lines"]
@@ -220,6 +214,20 @@ def _apply_edits_to_session(s, edits):
     }
 
 
+def _apply_edits_to_session(s, edits):
+    """Shared by /api/save and /api/csv: apply {line_id: text} to a
+    session, refresh its extraction. Returns (http_status, payload)."""
+    line_by_id = {ln["id"]: ln for ln in s["lines"]}
+    clean = {k: str(v) for k, v in edits.items() if k in line_by_id}
+    if not clean:
+        return 400, {"error": "Koi valid line nahi mili."}
+    try:
+        new_bytes, report = apply_edits(s["pdf"], line_by_id, clean)
+    except Exception as exc:  # noqa: BLE001
+        return 500, {"error": f"Save karte waqt dikkat: {exc}"}
+    return _refresh_session(s, new_bytes, report)
+
+
 @app.route("/api/save", methods=["POST"])
 def save():
     data = request.get_json(silent=True) or {}
@@ -231,6 +239,25 @@ def save():
     if not isinstance(edits, dict) or not edits:
         return jsonify({"error": "Koi change nahi mila."}), 400
     status, payload = _apply_edits_to_session(s, edits)
+    return jsonify(payload), status
+
+
+@app.route("/api/repair/<sid>", methods=["POST"])
+def repair(sid):
+    """Re-insert every text line with its current text, so a PDF whose
+    embedded font renders Devanagari broken (conjuncts don't form,
+    i-matras drop) comes out rendering correctly — text content is
+    unchanged. Same response shape as /api/save. Only text lines are
+    rewritten; form fields and annotations are left as-is."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify({"error": "Session khatam ho gaya — PDF dobara upload karo."}), 404
+    line_by_id = {ln["id"]: ln for ln in s["lines"]}
+    try:
+        new_bytes, report = repair_document(s["pdf"], line_by_id)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Repair nahi ho paya: {exc}"}), 500
+    status, payload = _refresh_session(s, new_bytes, report)
     return jsonify(payload), status
 
 
@@ -284,13 +311,32 @@ def csv_upload(sid):
         text = raw.decode("utf-8-sig")  # swallows the BOM
     except UnicodeDecodeError:
         return jsonify({"error": "Ye CSV file nahi lagti — UTF-8 CSV chahiye."}), 400
+    # Headers may be English (site download) or Hindi (user renamed them
+    # in Excel/Sheets: पंक्ति_पहचान = line_id, पाठ = text, ...). Map
+    # either spelling to the canonical column names before matching rows.
     try:
-        rows = list(csv.DictReader(io.StringIO(text)))
+        reader = csv.reader(io.StringIO(text))
+        raw_header = next(reader, None)
+        if raw_header is None:
+            return jsonify({"error": "CSV khaali hai — koi row nahi mili."}), 400
+        header_map = {
+            "line_id": "line_id", "page": "page", "line_no": "line_no",
+            "kind": "kind", "label": "label", "text": "text",
+            "पंक्ति_पहचान": "line_id", "पृष्ठ": "page",
+            "पंक्ति_संख्या": "line_no", "प्रकार": "kind",
+            "शीर्षक": "label", "पाठ": "text",
+        }
+        fieldnames = [
+            header_map.get((h or "").strip().lstrip("\ufeff"),
+                           (h or "").strip().lstrip("\ufeff"))
+            for h in raw_header
+        ]
+        rows = [dict(zip(fieldnames, row)) for row in reader if row]
     except Exception:  # noqa: BLE001
         return jsonify({"error": "CSV padhi nahi gayi — file kharab lagti hai."}), 400
     if not rows:
         return jsonify({"error": "CSV khaali hai — koi row nahi mili."}), 400
-    header = set(rows[0].keys() or [])
+    header = set(fieldnames)
     if "line_id" not in header or "text" not in header:
         return (
             jsonify(

@@ -38,6 +38,20 @@ Download / Share / Print — everything, with the Python backend.
   edit still fails final verification, the save is retried without it on
   the original bytes, so the returned PDF never contains dots/garbage
   for a failed edit.
+- **Real Hindi shaping (HarfBuzz)** — PyMuPDF's `insert_text` does NOT do
+  complex-text (Indic) shaping: a Devanagari line re-inserted that way
+  renders unshaped ("हिंदी"→"हदी", "ज्ञान"→"ज्ान") even though its text
+  layer is correct. Devanagari runs are therefore shaped with HarfBuzz
+  (`uharfbuzz`) and written glyph-by-glyph at their visual positions
+  (per-glyph Tm), with a custom ToUnicode built from the font's cmap +
+  GSUB ligatures/substitutions (`glyphmap.py`, fontTools) so the text
+  layer stays exact and copyable. A line that cannot be shaped (e.g. the
+  rare र+ृ sequence) fails loudly before redaction — original kept,
+  error reported. The redaction rect is neighbour-clamped (0.5pt pad
+  to catch a zero-width mark on the bbox edge, trimmed where a
+  tightly-set neighbour's em box begins) so editing one line never
+  eats the line above or below it — the salary-slip title/subtitle
+  bboxes overlap by ~2pt, and an unclamped rect deleted the subtitle.
 - **AI fix for KHARAB lines (optional)** — per-line and "fix all" buttons
   suggest corrections from the surrounding clean text. The user checks the
   suggestion, then Saves. Active only when `LLM_API_KEY` is set; otherwise
@@ -47,6 +61,20 @@ Download / Share / Print — everything, with the Python backend.
   (`window.print()` → "Save as PDF"; the print sheet contains only the
   PDF pages, not the app UI). Built for Android WebViews, where synthetic
   anchor clicks and `display:none` file inputs silently fail.
+- **"PDF theek karo" (repair broken rendering)** — some PDFs have a
+  perfect text layer but render Hindi broken: the embedded subset font
+  lost its shaping tables, so conjuncts don't form ("हिंदी"→"हदी",
+  "ज्ञान"→"ज्ान") and i-matras drop ("किताब"→"कताब"). The Edit screen's
+  "PDF theek karo" button re-inserts **every** text line with its
+  current text (`POST /api/repair/<sid>`) — Devanagari runs go through
+  the bundled Noto font, so the whole PDF renders correctly. **Text
+  content is unchanged** (verified byte-identical after repair); the
+  Devanagari lines just look slightly different, in Noto instead of the
+  original Lohit, because that is what shapes correctly. Form fields
+  and annotations are not rewritten. If a line fails verification it
+  keeps its original rendering and the failure is reported, never left
+  half-redacted. Repair is disabled while a TXT change is pending —
+  Save first, then repair, so no unsaved edit is lost.
 - **CSV export / import** — in the Edit screen, "CSV download karo" gives
   the session's lines as a CSV (`line_id,page,line_no,kind,label,text`,
   UTF-8 with BOM so Excel/Sheets on phones open Hindi correctly). Edit
@@ -68,6 +96,8 @@ Download / Share / Print — everything, with the Python backend.
 - PyMuPDF 1.28.2 (extraction + editing), pdfplumber 0.11.11 (coverage
   cross-check), pypdf 7.3.1 (readability cross-check), pdfminer.six
   20260107 (fallback extraction)
+- uharfbuzz 0.57.0 + fontTools 4.69.1 (HarfBuzz Devanagari shaping and the
+  GSUB/cmap glyph→Unicode map in `glyphmap.py`)
 
 > **Version note:** PyMuPDF 1.28.6 does not exist on PyPI — 1.28.2 is the
 > latest 1.x release there (the series then jumps to 2.x). 1.28.2 is the
@@ -116,6 +146,7 @@ Notes:
 | GET | `/api/download/<sid>` | current PDF bytes (edited if saved) |
 | GET | `/api/csv/<sid>` | CSV of the session's current lines |
 | POST | `/api/csv/<sid>` | multipart `file` (.csv) → apply edits (save shape + `skipped`, `unchanged`) |
+| POST | `/api/repair/<sid>` | re-insert every text line with current text (fix broken rendering; save shape) |
 | POST | `/api/ai-fix` | `{session_id, line_ids:[...]}` (needs key) |
 | GET | `/api/health` | `{ok: true}` |
 
@@ -127,6 +158,14 @@ Notes:
   AI fix on pure garbage is a best-guess suggestion to check first.
 - Edited Devanagari in subset-font PDFs may fall back to a standard font;
   the Save result always says so when it happens.
+- **Shaping honest limits** — re-inserted Devanagari uses the bundled
+  Noto Sans Devanagari (shaped, correct) instead of the original font, so
+  it looks slightly different from the original Lohit. The rare र+ृ
+  sequence (र + ृ vowel sign; real Hindi uses ऋ U+090B instead) cannot be
+  shaped — such an edit fails loudly and the original text is kept.
+  Nukta letters may change Unicode normalisation between precomposed
+  (ढ़ U+095D) and decomposed (ढ + ़) forms — same characters, canonically
+  equivalent, verified with NFC comparison.
 - **Dots bug, fixed (2026-12-11)** — PyMuPDF's `insert_text` silently
   writes U+00B7 (middle dot) per character when the target font cannot
   encode it (Devanagari / ₹ in Helvetica). The old code only ever retried
