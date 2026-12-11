@@ -6,7 +6,12 @@ services:
     name: pdf-edit-master
     env: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    # Fonts are fetched at build time (binary TTFs cannot be pushed through
+    # the repo connector): Devanagari insert runs need them; if the fetch
+    # ever fails the build fails loudly (curl -f) instead of deploying
+    # without fonts — and the engine refuses unrenderable edits rather
+    # than writing dots.
+    buildCommand: pip install -r requirements.txt && mkdir -p fonts && curl -fsSL -o fonts/NotoSansDevanagari-Regular.ttf https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf && curl -fsSL -o fonts/NotoSansDevanagari-Bold.ttf https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
     envVars:
       - key: PYTHON_VERSION

@@ -21,6 +21,7 @@ Behaviour (rebuilt from the documented behaviour of the live tool):
 - Files are handled in memory only; nothing is written to disk.
 """
 
+import os
 import re
 import struct
 
@@ -626,11 +627,186 @@ def extract_document(pdf_bytes):
 
 # --------------------------------------------------------------------------
 # Pure-copy edit: redaction + insert in the original font.
+#
+# DOTS BUG (2026-12-11): PyMuPDF's insert_text silently writes U+00B7
+# (middle dot) for EVERY character the target font cannot encode — no
+# exception. A Devanagari word or a rupee sign inserted with Helvetica
+# becomes "····· ·····" / "·25,000" in the PDF bytes. The old code only
+# ever retried with the same incapable Helvetica, so the dots survived.
+# The fix: plan the insert as font RUNS (Latin runs in the original /
+# Helvetica font, Devanagari runs in a bundled Noto Sans Devanagari
+# font), check BEFORE redacting that every character is covered by some
+# available font, and refuse the edit (original text intact) if not.
 # --------------------------------------------------------------------------
-def _insert_text_with_original_font(page, doc, line, new_text):
-    """Insert text at the line's origin/size/colour, original font if possible.
+_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+_NOTO_DEV_REG = os.path.join(_FONTS_DIR, "NotoSansDevanagari-Regular.ttf")
+_NOTO_DEV_BOLD = os.path.join(_FONTS_DIR, "NotoSansDevanagari-Bold.ttf")
+_cmap_coverage_cache = {}
+_noto_coverage_cache = None
 
-    Returns (used_original_font: bool, fontname_used: str).
+
+def _latin1_ok(text):
+    """True if every char is encodable in WinAnsi (Base-14 fonts)."""
+    try:
+        text.encode("cp1252")
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def _is_devanagari(ch):
+    o = ord(ch)
+    return 0x0900 <= o <= 0x097F or 0xA8E0 <= o <= 0xA8FF
+
+
+def _buffer_covers(buf, text):
+    """True if a font buffer's cmap covers every char of text."""
+    if not buf:
+        return False
+    key = hash(buf)
+    covered = _cmap_coverage_cache.get(key)
+    if covered is None:
+        covered = set(parse_cmap_glyph_to_unicode(buf).values())
+        _cmap_coverage_cache[key] = covered
+    return all(ord(c) in covered for c in text)
+
+
+def _noto_dev_covers(text):
+    """True if the bundled Noto Sans Devanagari covers every char."""
+    global _noto_coverage_cache
+    if _noto_coverage_cache is None:
+        _noto_coverage_cache = set()
+        for path in (_NOTO_DEV_REG, _NOTO_DEV_BOLD):
+            if os.path.exists(path):
+                try:
+                    with open(path, "rb") as fh:
+                        _noto_coverage_cache |= set(
+                            parse_cmap_glyph_to_unicode(fh.read()).values()
+                        )
+                except Exception:
+                    pass
+    return bool(_noto_coverage_cache) and all(
+        ord(c) in _noto_coverage_cache for c in text
+    )
+
+
+def _noto_dev_path(bold):
+    path = _NOTO_DEV_BOLD if bold else _NOTO_DEV_REG
+    return path if os.path.exists(path) else None
+
+
+def _font_covers(kind, key, text):
+    """Can this candidate font render `text`? kind is one of
+    'orig14' (Base-14 name), 'origbuf' (embedded font buffer),
+    'noto' (bundled Devanagari TTF path) or 'helv'."""
+    if kind in ("orig14", "helv"):
+        return _latin1_ok(text)
+    if kind == "origbuf":
+        return _buffer_covers(key, text)
+    if kind == "noto":
+        return _noto_dev_covers(text)
+    return False
+
+
+def _plan_insert_runs(page, doc, line, new_text):
+    """Split new_text into font runs, each renderable in one font.
+
+    Preference per run: the line's original font (Base-14 or embedded
+    buffer) if it covers the run, then bundled Noto Sans Devanagari,
+    then Helvetica (Latin-1 only). Raises ValueError if any character
+    cannot be rendered in any available font — the caller must then skip
+    the edit BEFORE redacting, so the original text survives intact.
+    Returns a list of {"text", "kind", "key"} dicts.
+    """
+    bold = "bold" in (line.get("font") or "").lower()
+    base14 = _base14_fontname(line.get("font", ""))
+    font_name = line.get("font", "")
+    buf = None
+    try:
+        for f in page.get_fonts(full=True):
+            if f[0] and (_fonts_match(f[3], font_name) or f[4] == font_name):
+                buf = _font_buffer_for_xref(doc, f[0])
+                if buf:
+                    break
+    except Exception:
+        buf = None
+    noto_path = _noto_dev_path(bold)
+
+    candidates = []
+    if base14:
+        candidates.append(("orig14", base14))
+    if buf:
+        candidates.append(("origbuf", buf))
+    if noto_path:
+        candidates.append(("noto", noto_path))
+    candidates.append(("helv", "helv"))
+
+    runs = []
+    for ch in new_text:
+        placed = False
+        if runs:
+            run = runs[-1]
+            if _font_covers(run["kind"], run["key"], run["text"] + ch):
+                run["text"] += ch
+                placed = True
+        if not placed:
+            for kind, key in candidates:
+                if _font_covers(kind, key, ch):
+                    runs.append({"text": ch, "kind": kind, "key": key})
+                    placed = True
+                    break
+        if not placed:
+            raise ValueError(
+                f"'{ch}' (U+{ord(ch):04X}) ko kisi available font me nahi "
+                "likha ja sakta — line waisi ki waisi rakhi."
+            )
+    return runs
+
+
+def _ensure_run_font(page, run):
+    """Fontname to use for one planned run (embeds the font if needed)."""
+    kind, key = run["kind"], run["key"]
+    if kind in ("orig14", "helv"):
+        return key
+    if kind == "noto":
+        bold = "Bold" in os.path.basename(key)
+        fname = "NotoDev-Bold" if bold else "NotoDev"
+    else:  # origbuf
+        fname = f"F{abs(hash(key)) % 100000}"
+    try:
+        for f in page.get_fonts(full=True):
+            if f[4] == fname:
+                return fname
+    except Exception:
+        pass
+    try:
+        if kind == "noto":
+            page.insert_font(fontname=fname, fontfile=key)
+        else:
+            page.insert_font(fontname=fname, fontbuffer=key)
+    except Exception:
+        # Embedding failed (e.g. CFF buffer) — fall through; the insert
+        # below will raise and the caller treats the edit as failed.
+        pass
+    return fname
+
+
+def _measure_font(run):
+    """A fitz.Font object for measuring one planned run's width."""
+    kind, key = run["kind"], run["key"]
+    if kind in ("orig14", "helv"):
+        return fitz.Font(key)
+    if kind == "noto":
+        return fitz.Font(fontfile=key)
+    return fitz.Font(fontbuffer=key)
+
+
+def _insert_text_with_original_font(page, doc, line, new_text, plan=None):
+    """Insert new_text at the line's origin/size/colour, in font runs.
+
+    Returns (used_original_font: bool, total_width: float). `plan` is a
+    pre-validated run list from _plan_insert_runs (callers validate
+    BEFORE redacting); when omitted it is planned here.
     """
     size = line["size"]
     color_int = line.get("color") or 0
@@ -640,42 +816,34 @@ def _insert_text_with_original_font(page, doc, line, new_text):
         (color_int & 255) / 255.0,
     )
     origin = (line["origin"][0], line["origin"][1])
-
-    base14 = _base14_fontname(line.get("font", ""))
-    if base14:
-        page.insert_text(origin, new_text, fontsize=size, fontname=base14, color=color)
-        return True, base14
-
-    # Try the embedded font buffer (full fonts work; subset fonts may fail).
-    # Match on the BASE font name (f[3]), not the resource name (f[4]):
-    # spans report e.g. 'NotoSansDevanagari-Regular' while the resource
-    # may be called 'dev' and the base font 'Noto Sans Devanagari Regular'.
-    font_name = line.get("font", "")
-    try:
-        fonts = page.get_fonts(full=True)
-        for f in fonts:
-            if f[0] and (_fonts_match(f[3], font_name) or f[4] == font_name):
-                buf = _font_buffer_for_xref(doc, f[0])
-                if buf:
-                    fname = f"F{abs(hash(font_name)) % 100000}"
-                    page.insert_font(fontname=fname, fontbuffer=buf)
-                    page.insert_text(
-                        origin, new_text, fontsize=size, fontname=fname, color=color
-                    )
-                    return True, fname
-    except Exception:
-        pass
-
-    # Last resort: standard font at the same size/colour (reported as fallback).
-    page.insert_text(origin, new_text, fontsize=size, fontname="helv", color=color)
-    return False, "helv"
+    if plan is None:
+        plan = _plan_insert_runs(page, doc, line, new_text)
+    used_orig = True
+    x = origin[0]
+    total_w = 0.0
+    for run in plan:
+        fname = _ensure_run_font(page, run)
+        if run["kind"] not in ("orig14", "origbuf"):
+            used_orig = False
+        try:
+            w = _measure_font(run).text_length(run["text"], fontsize=size)
+        except Exception:
+            w = len(run["text"]) * size * 0.5
+        page.insert_text((x, origin[1]), run["text"], fontsize=size, fontname=fname, color=color)
+        x += w
+        total_w += w
+    return used_orig, total_w
 
 
-def apply_edits(pdf_bytes, line_by_id, edits):
+def apply_edits(pdf_bytes, line_by_id, edits, _depth=0):
     """Apply {line_id: new_text} edits to a PDF (pure copy).
 
     line_by_id: {id: line dict} from the extraction stored server-side.
-    Returns (new_pdf_bytes, report dict).
+    Returns (new_pdf_bytes, report dict). If an edit does not survive
+    verification, the save is retried WITHOUT it on the original bytes
+    (one level), so the returned PDF never contains dots/garbage for a
+    failed edit — the original text stays intact and the failure is
+    reported, not hidden.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     applied = 0
@@ -716,39 +884,58 @@ def apply_edits(pdf_bytes, line_by_id, edits):
                 if not done:
                     errors.append(f"Note {line_id} nahi mila.")
                     continue
-            else:  # text: redact, then insert in the original font
+            else:  # text: plan first, then redact + insert.
+                # Plan BEFORE redacting: if the new text cannot be rendered
+                # in any available font, skip the edit and keep the original
+                # text — never redact-then-fail into middle dots.
+                try:
+                    plan = _plan_insert_runs(page, doc, line, new_text)
+                except ValueError as exc:
+                    errors.append(f"{line_id}: {exc}")
+                    continue
                 rect = fitz.Rect(*line["bbox"])
                 page.add_redact_annot(rect)
                 page.apply_redactions()
                 if new_text.strip():
-                    used_orig, _fname = _insert_text_with_original_font(
-                        page, doc, line, new_text
+                    used_orig, total_w = _insert_text_with_original_font(
+                        page, doc, line, new_text, plan
                     )
                     if not used_orig:
                         fallbacks += 1
-                    # Verify the inserted text is really there; if the
-                    # original-font insert produced garbage (subset font
-                    # \\x00 codes), redo it in the standard font.
+                    # Verify the inserted text is really there. The clip
+                    # covers the actual inserted extent (not a fixed +60),
+                    # and an empty extraction counts as failure (the old
+                    # check treated "" as a substring of everything).
+                    # PUA garbage is recovered via the page fonts' cmaps
+                    # before comparing, so a legitimate subset-font insert
+                    # is not needlessly redone in Helvetica.
+                    origin = (line["origin"][0], line["origin"][1])
                     clip = fitz.Rect(
-                        rect.x0 - 2, rect.y0 - 2, rect.x1 + 60, rect.y1 + 2
+                        rect.x0 - 2, rect.y0 - 2,
+                        max(rect.x1, origin[0] + total_w) + 5, rect.y1 + 2,
                     )
                     got = page.get_text("text", clip=clip).strip()
+                    if _has_broken(got):
+                        for gmap in _font_maps_for_page(doc, page).values():
+                            fixed = _recover_span_text(got, gmap)
+                            if fixed is not None and not _has_broken(fixed):
+                                got = fixed
+                                break
                     norm = lambda s: re.sub(r"\s+", " ", s).strip()
-                    if norm(new_text) not in norm(got) and norm(got) not in norm(new_text):
+                    if not got or (
+                        norm(new_text) not in norm(got)
+                        and norm(got) not in norm(new_text)
+                    ):
+                        # Redo with the SAME capable-font plan — never a
+                        # bare Helvetica redo: Helvetica cannot encode
+                        # Devanagari/rupee and would write dots again.
                         page.add_redact_annot(clip)
                         page.apply_redactions()
-                        page.insert_text(
-                            (line["origin"][0], line["origin"][1]),
-                            new_text,
-                            fontsize=line["size"],
-                            fontname="helv",
-                            color=(
-                                ((line.get("color") or 0) >> 16 & 255) / 255.0,
-                                ((line.get("color") or 0) >> 8 & 255) / 255.0,
-                                ((line.get("color") or 0) & 255) / 255.0,
-                            ),
+                        used_orig2, _w2 = _insert_text_with_original_font(
+                            page, doc, line, new_text, plan
                         )
-                        fallbacks += 1
+                        if not used_orig2:
+                            fallbacks += 1
             applied += 1
             edited_ids.add(line_id)
         except Exception as exc:  # noqa: BLE001 - report, don't crash the save
@@ -760,6 +947,7 @@ def apply_edits(pdf_bytes, line_by_id, edits):
     # lines intact.
     verified = True
     collateral = []
+    failed_ids = []
     try:
         check = extract_document(out_bytes)
         by_id = {ln["id"]: ln for ln in check["lines"]}
@@ -776,6 +964,7 @@ def apply_edits(pdf_bytes, line_by_id, edits):
                 r"\s+", " ", joined
             ):
                 verified = False
+                failed_ids.append(line_id)
         # Untouched lines must survive byte-identical in text.
         orig_texts = {}
         for ln in line_by_id.values():
@@ -795,6 +984,27 @@ def apply_edits(pdf_bytes, line_by_id, edits):
         verified = False
         errors.append(f"Verification nahi ho paya: {exc}")
 
+    # Backstop: if any edit did not survive verification, retry the save
+    # WITHOUT those edits on the ORIGINAL bytes, so the returned PDF never
+    # contains dots/garbage for a failed edit.
+    if not verified and _depth == 0 and failed_ids:
+        failed_note = [
+            f"Line {lid} save nahi ho payi — original text waisa ka waisa rakha."
+            for lid in failed_ids
+        ]
+        keep = {k: v for k, v in edits.items() if k not in set(failed_ids)}
+        if keep:
+            rb, rr = apply_edits(pdf_bytes, line_by_id, keep, _depth=1)
+            rr["errors"] = errors + failed_note + rr["errors"]
+            return rb, rr
+        return pdf_bytes, {
+            "applied": 0,
+            "verified": True,
+            "fallbacks": 0,
+            "collateral_damaged": [],
+            "errors": errors + failed_note,
+        }
+
     report = {
         "applied": applied,
         "verified": verified,
@@ -802,4 +1012,8 @@ def apply_edits(pdf_bytes, line_by_id, edits):
         "collateral_damaged": collateral[:10],
         "errors": errors,
     }
+    # Nothing actually changed — return the original bytes untouched
+    # (re-serialising would only change bytes, not content).
+    if applied == 0:
+        return pdf_bytes, report
     return out_bytes, report

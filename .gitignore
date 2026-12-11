@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 .env
+# Devanagari TTFs are fetched at build time (see render.yaml), not committed.
+fonts/

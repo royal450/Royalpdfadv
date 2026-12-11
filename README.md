@@ -27,6 +27,17 @@ Download / Share / Print — everything, with the Python backend.
   If the original font cannot be reused (e.g. a subset font that yields
   `\x00` codes) it falls back to a standard font at the same size/colour
   and **reports the fallback** in the Save result.
+- **Bundled Devanagari fonts** — `fonts/NotoSansDevanagari-Regular.ttf`
+  and `-Bold.ttf` are bundled with the project. New text is inserted as
+  font *runs*: Latin runs use the original font (or Helvetica), Devanagari
+  / ₹ runs use the bundled Noto font, so Hindi edits render and extract
+  correctly instead of turning into middle dots (see Honest limits).
+  Every character is checked for font coverage *before* redacting — if a
+  character cannot be rendered in any available font, that edit is
+  refused with a clear error and the original text stays intact. If an
+  edit still fails final verification, the save is retried without it on
+  the original bytes, so the returned PDF never contains dots/garbage
+  for a failed edit.
 - **AI fix for KHARAB lines (optional)** — per-line and "fix all" buttons
   suggest corrections from the surrounding clean text. The user checks the
   suggestion, then Saves. Active only when `LLM_API_KEY` is set; otherwise
@@ -36,6 +47,18 @@ Download / Share / Print — everything, with the Python backend.
   (`window.print()` → "Save as PDF"; the print sheet contains only the
   PDF pages, not the app UI). Built for Android WebViews, where synthetic
   anchor clicks and `display:none` file inputs silently fail.
+- **CSV export / import** — in the Edit screen, "CSV download karo" gives
+  the session's lines as a CSV (`line_id,page,line_no,kind,label,text`,
+  UTF-8 with BOM so Excel/Sheets on phones open Hindi correctly). Edit
+  the whole CSV in a spreadsheet, then "CSV upload karo" — rows match by
+  `line_id` only, unknown rows are skipped and reported, empty text
+  deletes that text, and the result refreshes exactly like a Save.
+- **Auto-save / restore** — every edit and every Save is auto-saved in the
+  phone's IndexedDB (never on the server). If the session ends or the
+  tab closes, the restore card ("Pichla kaam wapas lao") brings the work
+  back. A generation token + serialized writes prevent a stale pre-Save
+  edits map from overwriting the cleared one, and restore never re-applies
+  an edit that is already baked into the saved bytes.
 - **Privacy** — files live in server memory only for processing. Nothing
   is written to disk, stored, or published.
 
@@ -91,6 +114,8 @@ Notes:
 | GET | `/api/page/<sid>/<n>` | PNG preview of page n (150 dpi) |
 | POST | `/api/save` | `{session_id, edits:{line_id: text}}` |
 | GET | `/api/download/<sid>` | current PDF bytes (edited if saved) |
+| GET | `/api/csv/<sid>` | CSV of the session's current lines |
+| POST | `/api/csv/<sid>` | multipart `file` (.csv) → apply edits (save shape + `skipped`, `unchanged`) |
 | POST | `/api/ai-fix` | `{session_id, line_ids:[...]}` (needs key) |
 | GET | `/api/health` | `{ok: true}` |
 
@@ -102,3 +127,16 @@ Notes:
   AI fix on pure garbage is a best-guess suggestion to check first.
 - Edited Devanagari in subset-font PDFs may fall back to a standard font;
   the Save result always says so when it happens.
+- **Dots bug, fixed (2026-12-11)** — PyMuPDF's `insert_text` silently
+  writes U+00B7 (middle dot) per character when the target font cannot
+  encode it (Devanagari / ₹ in Helvetica). The old code only ever retried
+  with the same incapable Helvetica, so a Hindi edit came back as
+  "····· ·····". Fixed with coverage-checked font runs + pre-redaction
+  validation + a verification backstop; if a Save still cannot verify, the
+  UI stays in the Edit screen with a warning instead of silently showing
+  corrupted bytes. A character no font can render (e.g. CJK) is refused
+  before redaction, original text intact.
+- **Session data-loss** — server sessions live in RAM (2 h TTL) and the
+  Render free tier sleeps after ~15 min idle, which used to lose the open
+  PDF. The phone-side IndexedDB auto-save/restore above covers this; the
+  server still stores nothing beyond the live session.

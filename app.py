@@ -12,6 +12,8 @@ API:
   GET  /api/page/<sid>/<n>   -> PNG preview of page n (150 dpi)
   POST /api/save             -> {session_id, edits:{line_id: text}}
   GET  /api/download/<sid>   -> current PDF bytes (edited if saved)
+  GET  /api/csv/<sid>        -> CSV of the session's current lines
+  POST /api/csv/<sid>        -> multipart CSV -> apply edits (save shape)
   POST /api/ai-fix           -> {session_id, line_ids:[...]} (LLM, optional)
   GET  /api/health           -> {ok: true}
 
@@ -20,6 +22,7 @@ AI fix is OPTIONAL: it only works when the LLM_API_KEY env var is set
 override the endpoint and model). No key is ever hardcoded.
 """
 
+import csv
 import io
 import json
 import os
@@ -179,24 +182,17 @@ def page_preview(sid, pno):
     return Response(png, mimetype="image/png")
 
 
-@app.route("/api/save", methods=["POST"])
-def save():
-    data = request.get_json(silent=True) or {}
-    sid = data.get("session_id")
-    edits = data.get("edits") or {}
-    s = _get_session(sid)
-    if s is None:
-        return jsonify({"error": "Session khatam ho gaya — PDF dobara upload karo."}), 404
-    if not isinstance(edits, dict) or not edits:
-        return jsonify({"error": "Koi change nahi mila."}), 400
+def _apply_edits_to_session(s, edits):
+    """Shared by /api/save and /api/csv: apply {line_id: text} to a
+    session, refresh its extraction. Returns (http_status, payload)."""
     line_by_id = {ln["id"]: ln for ln in s["lines"]}
     clean = {k: str(v) for k, v in edits.items() if k in line_by_id}
     if not clean:
-        return jsonify({"error": "Koi valid line nahi mili."}), 400
+        return 400, {"error": "Koi valid line nahi mili."}
     try:
         new_bytes, report = apply_edits(s["pdf"], line_by_id, clean)
     except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"Save karte waqt dikkat: {exc}"}), 500
+        return 500, {"error": f"Save karte waqt dikkat: {exc}"}
     s["pdf"] = new_bytes
     s["edited"] = True
     s["version"] += 1
@@ -216,14 +212,143 @@ def save():
     except Exception:  # noqa: BLE001
         fresh = {"lines": _public_lines(s["lines"]), "broken_count": 0,
                  "recovered_count": 0, "coverage": {"covered": 0, "total": 0}}
-    return jsonify(
-        {
-            "ok": True,
-            "report": report,
-            "version": s["version"],
-            **fresh,
-        }
+    return 200, {
+        "ok": True,
+        "report": report,
+        "version": s["version"],
+        **fresh,
+    }
+
+
+@app.route("/api/save", methods=["POST"])
+def save():
+    data = request.get_json(silent=True) or {}
+    sid = data.get("session_id")
+    edits = data.get("edits") or {}
+    s = _get_session(sid)
+    if s is None:
+        return jsonify({"error": "Session khatam ho gaya — PDF dobara upload karo."}), 404
+    if not isinstance(edits, dict) or not edits:
+        return jsonify({"error": "Koi change nahi mila."}), 400
+    status, payload = _apply_edits_to_session(s, edits)
+    return jsonify(payload), status
+
+
+@app.route("/api/csv/<sid>")
+def csv_download(sid):
+    """Download the session's current lines as CSV (UTF-8 with BOM so
+    Excel/Sheets on phones open Hindi correctly). Columns:
+    line_id,page,line_no,kind,label,text — text last so commas/quotes
+    inside text are safely quoted by the csv module."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify({"error": "Session khatam ho gaya — PDF dobara upload karo."}), 404
+    buf = io.StringIO(newline="")
+    buf.write("\ufeff")  # BOM
+    w = csv.writer(buf)
+    w.writerow(["line_id", "page", "line_no", "kind", "label", "text"])
+    per_page = {}
+    for ln in s["lines"]:
+        n = per_page.get(ln["page"], 0) + 1
+        per_page[ln["page"]] = n
+        w.writerow(
+            [ln["id"], ln["page"] + 1, n, ln["kind"], ln.get("label", ""), ln["text"]]
+        )
+    name = s["filename"]
+    base = name[:-4] if name.lower().endswith(".pdf") else name
+    return Response(
+        buf.getvalue().encode("utf-8"),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{base}.csv"'},
     )
+
+
+@app.route("/api/csv/<sid>", methods=["POST"])
+def csv_upload(sid):
+    """Upload an edited CSV (multipart field `file`) and apply its rows
+    via the same engine as /api/save. Rows are matched by line_id only;
+    unknown line_ids are listed in `skipped` (not an error); rows whose
+    text equals the current text are counted in `unchanged`; empty text
+    deletes that text, same as the TXT panel. All rows are validated
+    before anything is applied; a bad file applies nothing (400)."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify({"error": "Session khatam ho gaya — PDF dobara upload karo."}), 404
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return jsonify({"error": "Koi CSV file nahi mili."}), 400
+    raw = f.read()
+    if len(raw) > 5 * 1024 * 1024:
+        return jsonify({"error": "CSV 5 MB se badi hai."}), 400
+    try:
+        text = raw.decode("utf-8-sig")  # swallows the BOM
+    except UnicodeDecodeError:
+        return jsonify({"error": "Ye CSV file nahi lagti — UTF-8 CSV chahiye."}), 400
+    try:
+        rows = list(csv.DictReader(io.StringIO(text)))
+    except Exception:  # noqa: BLE001
+        return jsonify({"error": "CSV padhi nahi gayi — file kharab lagti hai."}), 400
+    if not rows:
+        return jsonify({"error": "CSV khaali hai — koi row nahi mili."}), 400
+    header = set(rows[0].keys() or [])
+    if "line_id" not in header or "text" not in header:
+        return (
+            jsonify(
+                {
+                    "error": "CSV me line_id aur text column nahi mile — "
+                    "site se download ki hui CSV hi upload karo."
+                }
+            ),
+            400,
+        )
+    by_id = {ln["id"]: ln for ln in s["lines"]}
+    edits = {}
+    skipped = []
+    unchanged = 0
+    for row in rows:
+        lid = (row.get("line_id") or "").strip()
+        if not lid:
+            continue
+        if lid not in by_id:
+            skipped.append(lid)
+            continue
+        new_text = row.get("text")
+        if new_text is None:
+            continue
+        if new_text == by_id[lid]["text"]:
+            unchanged += 1
+            continue
+        edits[lid] = new_text
+    if not edits:
+        # Nothing to change — report counts, apply nothing.
+        try:
+            result = extract_document(s["pdf"])
+            fresh = {
+                "lines": _public_lines(result["lines"]),
+                "broken_count": result["broken_count"],
+                "recovered_count": result["recovered_count"],
+                "coverage": result["coverage"],
+            }
+        except Exception:  # noqa: BLE001
+            fresh = {"lines": _public_lines(s["lines"]), "broken_count": 0,
+                     "recovered_count": 0, "coverage": {"covered": 0, "total": 0}}
+        return jsonify(
+            {
+                "ok": True,
+                "report": {"applied": 0, "verified": True, "fallbacks": 0,
+                           "collateral_damaged": [], "errors": []},
+                "version": s["version"],
+                **fresh,
+                "skipped": skipped,
+                "unchanged": unchanged,
+            }
+        )
+    status, payload = _apply_edits_to_session(s, edits)
+    if status != 200:
+        return jsonify(payload), status
+    payload["skipped"] = skipped
+    payload["unchanged"] = unchanged
+    return jsonify(payload)
 
 
 @app.route("/api/download/<sid>")

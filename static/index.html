@@ -39,13 +39,13 @@
   .file-input{position:absolute;left:0;top:0;width:1px;height:1px;min-height:1px;
     opacity:0;clip-path:inset(0);overflow:hidden}
 
-  main{max-width:860px;margin:0 auto;padding:14px 12px 120px}
+  main{max-width:860px;margin:0 auto;padding:14px 12px 150px}
   .strip{font-size:13px;color:var(--muted);margin:0 0 10px;word-break:break-word}
   .strip b{color:#1c1c22}
 
   /* ---- upload card ---- */
   .upload-card{background:var(--card);border:2px dashed #c9c9d2;border-radius:16px;
-    padding:28px 18px;text-align:center}
+    padding:20px 18px;text-align:center}
   .upload-ic{width:64px;height:64px;border-radius:50%;background:var(--accent);
     color:#fff;display:inline-flex;align-items:center;justify-content:center;margin-bottom:12px}
   .upload-ic svg{width:30px;height:30px}
@@ -54,8 +54,8 @@
   .btn-red{background:var(--accent);color:#fff;border:0;border-radius:999px;
     padding:12px 26px;font-size:16px;font-weight:700}
   .btn-red:hover{background:var(--accent-dark)}
-  .points{text-align:left;max-width:560px;margin:18px auto 0;padding-left:20px;
-    color:#33333c;font-size:14px;line-height:1.7}
+  .points{text-align:left;max-width:560px;margin:14px auto 0;padding-left:20px;
+    color:#33333c;font-size:14px;line-height:1.55}
 
   /* ---- view screen ---- */
   .page-wrap{background:var(--card);border:1px solid var(--line);border-radius:12px;
@@ -128,6 +128,9 @@
   .help h3{margin:0 0 6px;font-size:16px}
   .help p{margin:0 0 12px;color:var(--muted);font-size:14px;line-height:1.5}
   .help .row{display:flex;flex-direction:column;gap:8px}
+  .csv-row{display:flex;gap:8px;margin:14px 0 4px;flex-wrap:wrap}
+  .csv-row .btn-big{flex:1;min-width:140px;text-align:center;cursor:pointer}
+  .csv-row label.btn-big{line-height:1.2}
   .help .x{position:absolute;top:8px;right:10px;border:0;background:transparent;
     font-size:20px;color:var(--muted)}
 
@@ -153,6 +156,7 @@
 <body>
 
 <input type="file" id="fileOpen" class="file-input" accept="application/pdf,.pdf" aria-label="PDF file chuno">
+<input type="file" id="csvOpen" class="file-input" accept=".csv,text/csv" aria-label="CSV file chuno">
 
 <header>
   <div class="grp">
@@ -202,6 +206,7 @@
         <li>Hindi + English — words nahi tootenge.</li>
         <li>Tooti (KHARAB) lines par AI fix button milega.</li>
         <li>File pane ke 3 tareeke — Download, Share, ya Print ("Save as PDF").</li>
+        <li>CSV download karke Excel/Sheets me edit karo, phir CSV upload karo — saare changes ek saath lag jayenge.</li>
         <li>File server par store nahi hoti — sirf memory me process hoti hai.</li>
       </ul>
     </div>
@@ -243,6 +248,10 @@
     <div id="noText" class="empty-note" hidden>
       Is PDF me koi text nahi mila — ye scanned ya photo wali PDF lagti hai.
       OCR is version me nahi hai.
+    </div>
+    <div class="csv-row">
+      <button class="btn-big btn-outline" id="btnCsvDownload">CSV download karo</button>
+      <label for="csvOpen" class="btn-big btn-outline" role="button">CSV upload karo</label>
     </div>
   </div>
 </main>
@@ -523,12 +532,64 @@ $("#btnSave").onclick = async () => {
     if (rep.fallbacks) msg += ` ${rep.fallbacks} line me original font nahi mila, standard font use hua.`;
     if (rep.collateral_damaged && rep.collateral_damaged.length) msg += " Kuch aur text ko nuksan pahuncha — check kar lo.";
     if (rep.errors && rep.errors.length) msg += " " + rep.errors[0];
-    toast(msg, 6000);
-    showMode("view");
+    const failed = !rep.verified || (rep.errors && rep.errors.length);
+    if (failed){
+      // Kuch line save nahi ho payi — kharab bytes ke saath View me mat
+      // bhejo; Edit me hi rakho taaki user dekhkar dobara theek kar sake.
+      toast("Dhyaan do: " + msg + " Edit me hi ho — jo line nahi badli woh check karke dobara Save karo.", 7000);
+      showMode("edit");
+    } else {
+      toast(msg, 6000);
+      showMode("view");
+    }
     autosaveAfterSave(d);
   }catch(err){ toast(err.message || "Save nahi ho paya."); }
   finally{ busy(false); }
 };
+
+/* ---------- CSV export / import ---------- */
+$("#btnCsvDownload").onclick = () => {
+  if (!state.sid) return;
+  const a = document.createElement("a");
+  a.href = `/api/csv/${state.sid}`;
+  a.download = (state.filename || "pdf").replace(/\.pdf$/i, "") + ".csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("CSV download ho rahi hai — Downloads me check karo. Excel/Sheets me edit karke yahin upload karo.", 5000);
+};
+$("#csvOpen").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!f || !state.sid) return;
+  busy(true);
+  try{
+    const fd = new FormData();
+    fd.append("file", f);
+    const r = await fetch(`/api/csv/${state.sid}`, { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "CSV upload nahi ho paya.");
+    const rep = d.report || {};
+    state.lines = d.lines; state.version = d.version; state.edited = true;
+    state.changes = {};
+    buildPrintSheet();
+    $("#fileStrip").innerHTML = `<b>${esc(state.filename)}</b> • ${state.pageCount} page • ${state.lines.length} lines • edited version`;
+    let msg = `CSV se ${rep.applied || 0} line badli — verification ${rep.verified ? "pass" : "fail"}.`;
+    if (d.skipped && d.skipped.length) msg += ` ${d.skipped.length} row chhod di (line_id nahi mili).`;
+    if (d.unchanged) msg += ` ${d.unchanged} row waise ki waisi thi.`;
+    if (rep.errors && rep.errors.length) msg += " " + rep.errors[0];
+    const failed = !rep.verified || (rep.errors && rep.errors.length);
+    if (failed){
+      toast("Dhyaan do: " + msg + " Edit me hi ho — check karke dobara karo.", 7000);
+      showMode("edit");
+    } else {
+      toast(msg, 6000);
+      showMode("view");
+    }
+    autosaveAfterSave(d);
+  }catch(err){ toast(err.message || "CSV upload nahi ho paya."); }
+  finally{ busy(false); }
+});
 
 /* ---------- download / share / print ---------- */
 async function tryShare(){
@@ -618,6 +679,15 @@ $("#btnNew").onclick = () => {
    nahi hota; restore purane /api/upload + /api/save se hi hota hai. */
 const IDB_DB = "pdf-edit-master", IDB_STORE = "work", IDB_KEY = "current";
 let idbPromise = null, idbUnavailable = false, autoSaveWarned = false;
+/* Race fix (dots bug, 2026-12-11): autosaveEdits (500ms debounce) aur
+   autosaveAfterSave (Save ke baad) read-modify-write karte hain. Bina
+   generation token ke ek STALE pre-Save edits map cleared state ko
+   overwrite kar sakta tha, aur restore phir woh edits dobara laga deta
+   tha. workGen har Save/upload par badhta hai; purane gen wale writes
+   drop hote hain. idbQueue saare writes ko ek line me lagata hai taaki
+   get->put kabhi interleave na ho. */
+let workGen = 0;
+let idbQueue = Promise.resolve();
 
 function idbOpen(){
   if (idbUnavailable) return Promise.resolve(null);
@@ -658,7 +728,14 @@ async function idbGetWork(){
     return r.ok ? (r.value || null) : null;
   }catch(e){ return null; }
 }
-async function idbSaveWork(partial){
+function idbSaveWork(partial){
+  // Serialize: har write pichle write ke poora hone ke baad hi chale,
+  // taaki get->merge->put kabhi interleave na ho.
+  const run = () => _idbSaveWorkInner(partial);
+  idbQueue = idbQueue.then(run, run);
+  return idbQueue;
+}
+async function _idbSaveWorkInner(partial){
   try{
     const cur = (await idbGetWork()) || {};
     const clean = {};
@@ -703,6 +780,7 @@ function setAutoSaveState(ts){
 
 /* upload ke baad: original PDF + lines + page count save karo */
 async function autosaveUpload(file, d){
+  workGen++; // purane session ke pending autosaveEdits stale ho gaye
   const ok = await idbSaveWork({
     filename: d.filename, originalPdf: file, editedPdf: null,
     lines: d.lines, pageCount: d.page_count, edits: {},
@@ -715,22 +793,27 @@ async function autosaveUpload(file, d){
 let autosaveTimer = null;
 function scheduleAutosaveEdits(){
   clearTimeout(autosaveTimer);
-  autosaveTimer = setTimeout(autosaveEdits, 500);
+  const gen = workGen;
+  autosaveTimer = setTimeout(() => autosaveEdits(gen), 500);
 }
-async function autosaveEdits(){
+async function autosaveEdits(gen){
   if (!state.sid) return;
+  if (gen !== undefined && gen !== workGen) return; // Save ho chuka — stale write drop karo
   const ok = await idbSaveWork({edits: Object.assign({}, state.changes), updatedAt: Date.now()});
   if (ok) setAutoSaveState(Date.now());
 }
 
 /* Save ke baad: latest edited PDF bytes bhi save karo, edits clear karo */
 async function autosaveAfterSave(d){
+  workGen++; // isse pehle schedule hue autosaveEdits stale ho gaye
   let editedBlob = null;
   try{
     const res = await fetch(downloadUrl());
     if (res.ok) editedBlob = await res.blob();
   }catch(e){ /* network fail — purana record rehne do */ }
-  const partial = {edits: {}, lines: d.lines, pageCount: d.page_count, version: d.version, updatedAt: Date.now()};
+  // edits: live state.changes (Save ke baad aam taur par {} — agar user
+  // ne download ke dauran type kiya to woh naye edits bach jayenge).
+  const partial = {edits: Object.assign({}, state.changes), lines: d.lines, pageCount: d.page_count, version: d.version, updatedAt: Date.now()};
   if (editedBlob) partial.editedPdf = editedBlob;
   const ok = await idbSaveWork(partial);
   if (ok) setAutoSaveState(Date.now());
@@ -781,16 +864,32 @@ $("#restoreBtn").onclick = async () => {
     $("#fileStrip").innerHTML = `<b>${esc(state.filename)}</b> • ${d.page_count} page • ${d.lines.length} lines` +
       (d.recovered_count ? ` • ${d.recovered_count} line auto-theek hui` : "");
     const edits = rec.edits || {};
-    if (Object.keys(edits).length){
+    /* Stale-edit filter: restore kabhi woh edit dobara nahi lagayega jo
+       pehle se hi saved bytes me lagi hui hai (current text == new text),
+       ya jiski line ab waisi nahi rahi (saved snapshot se mismatch —
+       IDs shift ho gaye ho sakte hain). Galat line par edit lagne se
+       behtar hai use chhod dena. */
+    const filtered = {};
+    let dropped = 0;
+    for (const [id, text] of Object.entries(edits)){
+      const cur = state.lines.find(l => l.id === id);
+      if (!cur){ dropped++; continue; }
+      if (cur.text === text){ dropped++; continue; }
+      const snap = (rec.lines || []).find(l => l.id === id);
+      if (snap && snap.text !== cur.text){ dropped++; continue; }
+      filtered[id] = text;
+    }
+    if (dropped) toast(`${dropped} purani edit chhod di gayi — woh pehle se hi PDF me lagi hui thi.`, 5000);
+    if (Object.keys(filtered).length){
       const r2 = await fetch("/api/save", {method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({session_id: state.sid, edits})});
+        body: JSON.stringify({session_id: state.sid, edits: filtered})});
       const d2 = await r2.json();
       if (!r2.ok) throw new Error(d2.error || "Edits wapas nahi lag paye.");
       state.lines = d2.lines; state.version = d2.version; state.edited = true; state.changes = {};
       buildPrintSheet();
       const applied = (d2.report && d2.report.applied) || 0;
-      if (applied < Object.keys(edits).length)
+      if (applied < Object.keys(filtered).length)
         toast("Kuch edits wapas nahi lag paye — Edit me check kar lo.", 5000);
       await autosaveAfterSave(d2);
     } else {
